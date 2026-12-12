@@ -83,7 +83,7 @@ def build_rag_context(
     return "\n".join(lines)
 
 
-def _generate_statistical_fallback_advice(
+def generate_statistical_advice(
     current: TrendWindow,
     matches: list[RetrievalMatch],
     stats: AnalogStatistics,
@@ -143,63 +143,41 @@ def _generate_statistical_fallback_advice(
     )
 
 
-def generate_investment_advice(
-    current: TrendWindow,
-    matches: list[RetrievalMatch],
-    use_llm: bool = True,
-) -> dict[str, Any]:
-    """Generate RAG-grounded investment advice using an OpenAI-compatible LLM with graceful fallback."""
-    stats = compute_analog_statistics(matches)
-    rag_context = build_rag_context(current, matches, stats)
+LLM_SYSTEM_PROMPT = (
+    "你是一位资深加密货币量化分析师与风控顾问。你将收到当前比特币（BTC）的价格技术面特征，"
+    "以及通过 RAG 检索得到的历史最相似走势及其后续真实涨跌幅统计。\n"
+    "请基于这些检索到的事实数据，输出一份客观、专业、结构清晰的中文投资分析报告，包含：\n"
+    "1. **当前走势诊断与历史周期定位**（对比最相似的几个历史阶段，指出共同点与关键差异）\n"
+    "2. **后续走势情景推演**（给出基准情景、乐观情景、悲观情景及大致概率/幅度参考）\n"
+    "3. **具体投资与仓位建议**（明确偏多/中性/偏空立场、分批建仓/减仓策略、参考止盈与止损风控区间）\n"
+    "4. **核心风险提示与失效条件**（说明什么情况下该历史类比会失效，以及需重点盯盘的指标）\n"
+    "要求：\n"
+    "- 严格引用检索到的历史日期与真实统计数据，严禁编造数据。\n"
+    "- 语气理性克制，强调概率思维与风控，并在末尾附上简短免责声明。"
+)
 
-    if not use_llm or not settings.openai_api_key:
-        return {
-            "mode": "statistical_fallback",
-            "model": "rule-based-quant",
-            "advice": _generate_statistical_fallback_advice(current, matches, stats),
-            "stats": stats,
-            "context": rag_context,
-        }
 
-    system_prompt = (
-        "你是一位资深加密货币量化分析师与风控顾问。你将收到当前比特币（BTC）的价格技术面特征，"
-        "以及通过 RAG 检索得到的历史最相似走势及其后续真实涨跌幅统计。\n"
-        "请基于这些检索到的事实数据，输出一份客观、专业、结构清晰的中文投资分析报告，包含：\n"
-        "1. **当前走势诊断与历史周期定位**（对比最相似的几个历史阶段，指出共同点与关键差异）\n"
-        "2. **后续走势情景推演**（给出基准情景、乐观情景、悲观情景及大致概率/幅度参考）\n"
-        "3. **具体投资与仓位建议**（明确偏多/中性/偏空立场、分批建仓/减仓策略、参考止盈与止损风控区间）\n"
-        "4. **核心风险提示与失效条件**（说明什么情况下该历史类比会失效，以及需重点盯盘的指标）\n"
-        "要求：\n"
-        "- 严格引用检索到的历史日期与真实统计数据，严禁编造数据。\n"
-        "- 语气理性克制，强调概率思维与风控，并在末尾附上简短免责声明。"
+def call_llm(rag_context: str) -> str:
+    """Call the chat model via LangChain ChatOpenAI (OpenAI-compatible endpoints)."""
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from langchain_openai import ChatOpenAI
+
+    llm = ChatOpenAI(
+        api_key=settings.openai_api_key,
+        base_url=settings.openai_base_url,
+        model=settings.openai_model,
+        temperature=0.3,
     )
-
-    try:
-        from openai import OpenAI
-
-        client = OpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url)
-        resp = client.chat.completions.create(
-            model=settings.openai_model,
-            temperature=0.3,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": rag_context},
-            ],
+    resp = llm.invoke(
+        [
+            SystemMessage(content=LLM_SYSTEM_PROMPT),
+            HumanMessage(content=rag_context),
+        ]
+    )
+    content = resp.content
+    if isinstance(content, list):
+        # Newer LangChain may return content blocks; keep text parts only.
+        content = "".join(
+            block.get("text", "") if isinstance(block, dict) else str(block) for block in content
         )
-        content = resp.choices[0].message.content or ""
-        return {
-            "mode": "llm_rag",
-            "model": settings.openai_model,
-            "advice": content.strip(),
-            "stats": stats,
-            "context": rag_context,
-        }
-    except Exception as exc:
-        fallback = _generate_statistical_fallback_advice(current, matches, stats)
-        return {
-            "mode": "statistical_fallback",
-            "model": f"fallback (LLM error: {exc})",
-            "advice": f"> ⚠️ LLM 调用失败（{exc}），已自动切换为量化统计模式。\n\n{fallback}",
-            "stats": stats,
-            "context": rag_context,
-        }
+    return str(content or "").strip()

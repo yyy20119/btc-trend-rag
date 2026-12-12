@@ -7,8 +7,8 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 
-from src.advisor import generate_investment_advice
-from src.config import settings
+from src.agent_graph import run_advisor_graph
+from src.config import SUPPORTED_INTERVALS, bars_per_day, interval_defaults, settings
 from src.data_fetcher import fetch_btc_history
 from src.features import build_historical_windows
 from src.rag_store import TrendRAGStore
@@ -18,23 +18,24 @@ DATA_TTL_SECONDS = 3600  # 每小时自动更新一次
 
 
 @st.cache_data(ttl=DATA_TTL_SECONDS, show_spinner=False)
-def load_market_data() -> tuple[pd.DataFrame, str]:
-    df = fetch_btc_history(force_refresh=True)
+def load_market_data(interval: str) -> tuple[pd.DataFrame, str]:
+    df = fetch_btc_history(interval=interval, force_refresh=True)
     updated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return df, updated_at
 
 
 @st.cache_resource(ttl=DATA_TTL_SECONDS, show_spinner=False)
-def load_rag_bundle(window_size: int, horizon_days: int, updated_at: str):
-    df, _ = load_market_data()
+def load_rag_bundle(interval: str, window_size: int, horizon_days: int, stride: int, updated_at: str):
+    df, _ = load_market_data(interval)
     hist_windows, current_window = build_historical_windows(
         df,
         window_size=window_size,
         horizon_days=horizon_days,
-        stride=settings.stride,
+        stride=stride,
+        interval=interval,
     )
     store = TrendRAGStore()
-    store.build(hist_windows, window_size=window_size, horizon_days=horizon_days)
+    store.build(hist_windows, window_size=window_size, horizon_days=horizon_days, interval=interval)
     return store, current_window
 
 st.set_page_config(page_title="BTC Trend RAG", page_icon="₿", layout="wide")
@@ -44,10 +45,40 @@ st.info("免责声明：本页面内容仅基于历史价格形态检索与统�
 
 with st.sidebar:
     st.header("参数配置")
-    window_size = st.slider("对比窗口天数 (Window)", min_value=14, max_value=90, value=settings.window_size, step=1)
-    horizon_days = st.slider("后续观察天数 (Horizon)", min_value=7, max_value=60, value=settings.horizon_days, step=1)
+    interval = st.selectbox(
+        "K线周期",
+        options=list(SUPPORTED_INTERVALS),
+        index=list(SUPPORTED_INTERVALS).index(settings.interval)
+        if settings.interval in SUPPORTED_INTERVALS
+        else 0,
+        help="1d=日线；4h=4小时线（窗口/观察期按K线根数，内部仍统计日历 7/14/30 日收益）",
+    )
+    defaults = interval_defaults(interval)
+    bpd = bars_per_day(interval)
+    window_size = st.slider(
+        f"对比窗口（K线根数，约=天数×{bpd}）",
+        min_value=max(12, defaults["window_size"] // 2),
+        max_value=max(120, defaults["window_size"] * 2),
+        value=defaults["window_size"],
+        step=1,
+        help=f"当前周期 {interval}：一天约 {bpd} 根K线。例如 42 根 4h ≈ 7 天。",
+    )
+    horizon_days = st.slider(
+        f"后续观察（K线根数，约=天数×{bpd}）",
+        min_value=max(6, defaults["horizon_days"] // 4),
+        max_value=max(240, defaults["horizon_days"]),
+        value=defaults["horizon_days"],
+        step=1,
+        help=f"用于统计相似样本之后的走势长度。当前周期一天约 {bpd} 根K线。",
+    )
     top_k = st.slider("相似样本数量 (Top-K)", min_value=3, max_value=10, value=settings.top_k, step=1)
-    min_gap = st.slider("历史样本最小间隔天数", min_value=7, max_value=60, value=settings.min_gap_days, step=1)
+    min_gap = st.slider(
+        "历史样本最小间隔天数",
+        min_value=1,
+        max_value=60,
+        value=defaults["min_gap_days"],
+        step=1,
+    )
     use_dtw = st.checkbox("启用 DTW 形态重排", value=True)
     llm_available = settings.enable_llm and bool(settings.openai_api_key)
     use_llm = st.checkbox(
@@ -59,9 +90,15 @@ with st.sidebar:
     st.divider()
     st.caption("行情与索引每小时自动更新一次，无需手动刷新。")
 
-with st.spinner("正在加载历史行情并检索相似走势..."):
-    _, updated_at = load_market_data()
-    store, current_window = load_rag_bundle(window_size, horizon_days, updated_at)
+with st.spinner(f"正在加载 {interval} 历史行情并检索相似走势..."):
+    _, updated_at = load_market_data(interval)
+    store, current_window = load_rag_bundle(
+        interval,
+        window_size,
+        horizon_days,
+        defaults["stride"],
+        updated_at,
+    )
 
     matches = store.retrieve(
         current_window,
@@ -69,17 +106,22 @@ with st.spinner("正在加载历史行情并检索相似走势..."):
         min_gap_days=min_gap,
         use_dtw_rerank=use_dtw,
     )
-    result = generate_investment_advice(current_window, matches, use_llm=use_llm)
+    result = run_advisor_graph(current_window, matches, use_llm=use_llm)
 
 with st.sidebar:
     st.caption(f"上次更新：{updated_at}")
 
 # Top metrics
+approx_days = window_size / bpd
 col1, col2, col3, col4 = st.columns(4)
-col1.metric("当前价格 (USD)", f"${current_window.end_price:,.2f}", f"{current_window.period_return_pct:+.2f}% ({window_size}d)")
+col1.metric(
+    "当前价格 (USD)",
+    f"${current_window.end_price:,.2f}",
+    f"{current_window.period_return_pct:+.2f}% ({window_size}×{interval}≈{approx_days:.1f}d)",
+)
 col2.metric("当前形态", current_window.regime_label)
 col3.metric("RSI(14)", f"{current_window.rsi_end:.1f}")
-stat_30d = result["stats"].horizons.get("30d") or result["stats"].horizons.get("14d") or {}
+stat_30d = result["stats"].horizons.get("30d") or result["stats"].horizons.get("14d") or result["stats"].horizons.get("7d") or {}
 col4.metric(
     "历史相似样本后续胜率",
     f"{stat_30d.get('win_rate', 0):.1f}%",
@@ -87,7 +129,7 @@ col4.metric(
 )
 
 # Chart
-chart_path = plot_analog_comparison(current_window, matches)
+chart_path = plot_analog_comparison(current_window, matches, interval=interval)
 st.image(str(chart_path), caption="当前走势与历史 Top-K 相似走势对比（虚线为历史后续走势）", width="stretch")
 
 # Table

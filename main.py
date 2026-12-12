@@ -10,8 +10,8 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
 
-from src.advisor import generate_investment_advice
-from src.config import settings
+from src.agent_graph import run_advisor_graph
+from src.config import SUPPORTED_INTERVALS, interval_defaults, normalize_interval, settings
 from src.data_fetcher import fetch_btc_history
 from src.features import build_historical_windows
 from src.rag_store import TrendRAGStore
@@ -20,45 +20,65 @@ from src.visualizer import plot_analog_comparison
 console = Console()
 
 
+def _apply_interval_defaults(args: argparse.Namespace) -> None:
+    """Normalize interval and fill window/horizon/stride/gap when user only switches interval."""
+    args.interval = normalize_interval(args.interval)
+    defaults = interval_defaults(args.interval)
+    if getattr(args, "window", None) is None:
+        args.window = defaults["window_size"]
+    if getattr(args, "horizon", None) is None:
+        args.horizon = defaults["horizon_days"]
+    if getattr(args, "stride", None) is None:
+        args.stride = defaults["stride"]
+    if getattr(args, "min_gap", None) is None:
+        args.min_gap = defaults["min_gap_days"]
+
+
 def cmd_update(args: argparse.Namespace) -> None:
+    _apply_interval_defaults(args)
     console.print(f"[bold cyan]正在拉取 {args.symbol} ({args.interval}) 历史行情数据...[/bold cyan]")
     df = fetch_btc_history(symbol=args.symbol, interval=args.interval, force_refresh=True)
+    fmt = "%Y-%m-%d" if args.interval == "1d" else "%Y-%m-%d %H:%M"
     console.print(
         f"[green]数据更新完成[/green]：共 {len(df)} 条K线 "
-        f"({df['date'].iloc[0].strftime('%Y-%m-%d')} ~ {df['date'].iloc[-1].strftime('%Y-%m-%d')})"
+        f"({df['date'].iloc[0].strftime(fmt)} ~ {df['date'].iloc[-1].strftime(fmt)})"
     )
 
     console.print(
-        f"[bold cyan]正在构建 RAG 向量索引 (window={args.window}, horizon={args.horizon}, stride={args.stride})...[/bold cyan]"
+        f"[bold cyan]正在构建 RAG 向量索引 "
+        f"(interval={args.interval}, window={args.window}, horizon={args.horizon}, stride={args.stride})...[/bold cyan]"
     )
     hist_windows, _ = build_historical_windows(
         df,
         window_size=args.window,
         horizon_days=args.horizon,
         stride=args.stride,
+        interval=args.interval,
     )
     store = TrendRAGStore()
-    store.build(hist_windows, window_size=args.window, horizon_days=args.horizon)
+    store.build(hist_windows, window_size=args.window, horizon_days=args.horizon, interval=args.interval)
     console.print(
         f"[green]索引构建成功[/green]：共索引 {len(hist_windows)} 个历史走势片段（文本模式：{store.embedding_mode}）。"
     )
 
 
 def cmd_analyze(args: argparse.Namespace) -> None:
+    _apply_interval_defaults(args)
     df = fetch_btc_history(symbol=args.symbol, interval=args.interval, force_refresh=args.refresh)
     hist_windows, current_window = build_historical_windows(
         df,
         window_size=args.window,
         horizon_days=args.horizon,
         stride=args.stride,
+        interval=args.interval,
     )
 
     store = TrendRAGStore()
-    if args.refresh or not store.exists(args.window, args.horizon):
+    if args.refresh or not store.exists(args.window, args.horizon, interval=args.interval):
         console.print("[cyan]未找到对应参数索引或已请求刷新，正在自动构建 RAG 索引...[/cyan]")
-        store.build(hist_windows, window_size=args.window, horizon_days=args.horizon)
+        store.build(hist_windows, window_size=args.window, horizon_days=args.horizon, interval=args.interval)
     else:
-        store.load(args.window, args.horizon)
+        store.load(args.window, args.horizon, interval=args.interval)
 
     matches = store.retrieve(
         current_window,
@@ -111,7 +131,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     console.print(table)
 
     # Generate RAG investment advice
-    result = generate_investment_advice(current_window, matches, use_llm=not args.no_llm)
+    result = run_advisor_graph(current_window, matches, use_llm=not args.no_llm)
     console.print(
         Panel(
             Markdown(result["advice"].replace("~", r"\~")),
@@ -122,7 +142,12 @@ def cmd_analyze(args: argparse.Namespace) -> None:
 
     if not args.no_plot:
         out_path = Path(args.plot_path) if args.plot_path else None
-        saved = plot_analog_comparison(current_window, matches, output_path=out_path)
+        saved = plot_analog_comparison(
+            current_window,
+            matches,
+            output_path=out_path,
+            interval=args.interval,
+        )
         console.print(f"[bold green]走势对比图已保存至：[/bold green]{saved}")
 
 
@@ -133,21 +158,51 @@ def build_parser() -> argparse.ArgumentParser:
     # update
     p_upd = subparsers.add_parser("update", help="拉取最新 BTC 历史数据并重建 RAG 索引")
     p_upd.add_argument("--symbol", default=settings.symbol, help="交易对，默认 BTCUSDT")
-    p_upd.add_argument("--interval", default=settings.interval, help="K线周期，默认 1d")
-    p_upd.add_argument("--window", type=int, default=settings.window_size, help="走势窗口天数，默认 30")
-    p_upd.add_argument("--horizon", type=int, default=settings.horizon_days, help="后续观察天数，默认 30")
-    p_upd.add_argument("--stride", type=int, default=settings.stride, help="滑动步长，默认 3")
+    p_upd.add_argument(
+        "--interval",
+        default=settings.interval,
+        choices=SUPPORTED_INTERVALS,
+        help=f"K线周期，支持 {', '.join(SUPPORTED_INTERVALS)}；默认 {settings.interval}",
+    )
+    p_upd.add_argument(
+        "--window",
+        type=int,
+        default=None,
+        help="走势窗口长度（按K线根数；1d 默认30，4h 默认42≈7天）",
+    )
+    p_upd.add_argument(
+        "--horizon",
+        type=int,
+        default=None,
+        help="后续观察长度（按K线根数；1d 默认30，4h 默认180≈30天）",
+    )
+    p_upd.add_argument("--stride", type=int, default=None, help="滑动步长（按K线根数）")
     p_upd.set_defaults(func=cmd_update)
 
     # analyze
     p_ana = subparsers.add_parser("analyze", help="检索与当前最相似的历史走势并生成历史走势参考")
     p_ana.add_argument("--symbol", default=settings.symbol, help="交易对，默认 BTCUSDT")
-    p_ana.add_argument("--interval", default=settings.interval, help="K线周期，默认 1d")
-    p_ana.add_argument("--window", type=int, default=settings.window_size, help="当前对比窗口天数，默认 30")
-    p_ana.add_argument("--horizon", type=int, default=settings.horizon_days, help="历史后续观察天数，默认 30")
-    p_ana.add_argument("--stride", type=int, default=settings.stride, help="滑动步长，默认 3")
+    p_ana.add_argument(
+        "--interval",
+        default=settings.interval,
+        choices=SUPPORTED_INTERVALS,
+        help=f"K线周期，支持 {', '.join(SUPPORTED_INTERVALS)}；默认 {settings.interval}",
+    )
+    p_ana.add_argument(
+        "--window",
+        type=int,
+        default=None,
+        help="当前对比窗口长度（按K线根数；1d 默认30，4h 默认42≈7天）",
+    )
+    p_ana.add_argument(
+        "--horizon",
+        type=int,
+        default=None,
+        help="历史后续观察长度（按K线根数；1d 默认30，4h 默认180≈30天）",
+    )
+    p_ana.add_argument("--stride", type=int, default=None, help="滑动步长（按K线根数）")
     p_ana.add_argument("--top-k", type=int, default=settings.top_k, help="返回最相似的历史片段数量，默认 5")
-    p_ana.add_argument("--min-gap", type=int, default=settings.min_gap_days, help="历史片段间最小间隔天数，默认 21")
+    p_ana.add_argument("--min-gap", type=int, default=None, help="历史片段间最小间隔天数（日历日）")
     p_ana.add_argument("--refresh", action="store_true", help="强制刷新最新市场数据并重建索引")
     p_ana.add_argument("--no-dtw", action="store_true", help="关闭 DTW 形态重排（速度更快）")
     p_ana.add_argument("--no-llm", action="store_true", help="仅使用本地量化统计模式，不调用 LLM")

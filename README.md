@@ -6,7 +6,8 @@
 
 ## 核心特性
 
-- **实时历史行情拉取与缓存**：自动从 Binance 公开接口（失败时自动回退至 CryptoCompare）拉取 BTC 历史日线 OHLCV 数据并缓存至本地 `data/`。
+- **多周期 K 线**：支持 `1d` 日线与 `4h` 四小时线（缓存为 `data/BTCUSDT_1d.csv` / `data/BTCUSDT_4h.csv`，索引按周期隔离）。
+- **实时历史行情拉取与缓存**：自动从 Binance 公开接口拉取 OHLCV（`1d` 失败时可回退 CryptoCompare）。`update` / `--refresh` 时按本地最后一根 K 线**增量补拉**并合并去重；无缓存时才全量拉取。
 - **Hybrid RAG 混合检索**：
   - **定量形态向量**：Z-Score 标准化价格曲线 + 技术指标（MA20/50/200 偏离度、RSI14、MACD、布林带分位、波动率、量比）。
   - **DTW 形态重排**：使用动态时间规整（Dynamic Time Warping）精排走势几何相似度。
@@ -60,11 +61,15 @@ cp .env.example .env
 ### 3. 运行 CLI
 
 ```bash
-# 拉取最新 BTC 历史数据并构建 RAG 索引
+# 拉取最新 BTC 日线并构建 RAG 索引
 python main.py update
 
 # 检索与当前最相似的 Top-5 历史走势、生成投资建议并输出对比图
 python main.py analyze --window 30 --top-k 5
+
+# 使用 4 小时 K 线（默认 window=42≈7天，horizon=180≈30天）
+python main.py update --interval 4h
+python main.py analyze --interval 4h --top-k 5
 ```
 
 ### 4. 启动交互式 Web 看板

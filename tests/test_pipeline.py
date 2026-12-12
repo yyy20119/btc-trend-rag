@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from src.advisor import generate_investment_advice
+from src.agent_graph import run_advisor_graph
 from src.features import build_historical_windows
 from src.rag_store import TrendRAGStore
 from src.visualizer import plot_analog_comparison
@@ -59,7 +59,7 @@ def test_full_rag_pipeline(tmp_path: Path) -> None:
     assert scores == sorted(scores, reverse=True)
 
     # Verify advice generation (statistical fallback)
-    result = generate_investment_advice(current_window, matches, use_llm=False)
+    result = run_advisor_graph(current_window, matches, use_llm=False)
     assert result["mode"] == "statistical_fallback"
     assert "历史走势参考" in result["advice"]
     assert "30d" in result["stats"].horizons

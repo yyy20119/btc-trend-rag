@@ -9,21 +9,34 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 
-from .config import settings
+from .config import bars_per_day, normalize_interval, settings
 from .features import TrendWindow
 from .rag_store import RetrievalMatch
 
 matplotlib.use("Agg")
 
 
+def _window_label(bar_count: int, interval: str) -> str:
+    itv = normalize_interval(interval)
+    bpd = bars_per_day(itv)
+    if itv == "1d":
+        return f"{bar_count}D"
+    approx_days = bar_count / bpd
+    return f"{bar_count}×{itv}≈{approx_days:.1f}D"
+
+
 def plot_analog_comparison(
     current: TrendWindow,
     matches: list[RetrievalMatch],
     output_path: Optional[Path] = None,
+    interval: str = "1d",
 ) -> Path:
     """Plot normalized current curve against top-K historical analogs and their forward paths."""
     settings.ensure_dirs()
-    save_path = output_path or (settings.output_dir / f"btc_rag_{current.end_date}.png")
+    itv = normalize_interval(interval)
+    # Avoid colons in filenames for intraday end stamps
+    safe_end = current.end_date.replace(":", "").replace(" ", "_")
+    save_path = output_path or (settings.output_dir / f"btc_rag_{itv}_{safe_end}.png")
     save_path.parent.mkdir(parents=True, exist_ok=True)
 
     plt.style.use("dark_background")
@@ -85,16 +98,28 @@ def plot_analog_comparison(
 
     ax.axvline(0, color="#ffbe0b", linestyle=":", linewidth=1.6, alpha=0.9)
     ax.axhline(0, color="#888888", linestyle="-", linewidth=0.8, alpha=0.5)
-    ax.text(0.4, ax.get_ylim()[1] * 0.90, "Today (Day 0)", color="#ffbe0b", fontsize=9, fontweight="bold")
+    now_label = "Now (Bar 0)" if itv != "1d" else "Today (Day 0)"
+    ax.text(0.4, ax.get_ylim()[1] * 0.90, now_label, color="#ffbe0b", fontsize=9, fontweight="bold")
 
+    pattern_label = _window_label(w_len, itv)
     ax.set_title(
-        f"BTC Price Trend RAG: Current {w_len}D Pattern vs Top-{len(matches)} Historical Analogs",
+        f"BTC Price Trend RAG: Current {pattern_label} Pattern vs Top-{len(matches)} Historical Analogs",
         fontsize=13,
         fontweight="bold",
         pad=14,
     )
-    ax.set_xlabel("Days Relative to Window End (Negative = Past Pattern, Positive = Subsequent Outcome)", fontsize=10)
-    ax.set_ylabel("Return Relative to Day 0 (%)", fontsize=10)
+    if itv == "1d":
+        ax.set_xlabel(
+            "Days Relative to Window End (Negative = Past Pattern, Positive = Subsequent Outcome)",
+            fontsize=10,
+        )
+        ax.set_ylabel("Return Relative to Day 0 (%)", fontsize=10)
+    else:
+        ax.set_xlabel(
+            f"Bars ({itv}) Relative to Window End (Negative = Past Pattern, Positive = Subsequent Outcome)",
+            fontsize=10,
+        )
+        ax.set_ylabel("Return Relative to Bar 0 (%)", fontsize=10)
     ax.grid(True, alpha=0.18, linestyle="--")
     ax.legend(loc="upper left", fontsize=8.5, framealpha=0.35)
 

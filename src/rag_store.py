@@ -61,6 +61,16 @@ def _z_normalize(values: list[float]) -> np.ndarray:
     return (arr - float(np.mean(arr))) / std
 
 
+def _parse_window_ts(value: str) -> datetime:
+    """Parse TrendWindow start/end stamps for both daily and intraday formats."""
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    raise ValueError(f"Unrecognized window timestamp: {value!r}")
+
+
 class TrendRAGStore:
     """Persistent hybrid vector index for historical BTC trend windows."""
 
@@ -75,8 +85,23 @@ class TrendRAGStore:
         self.vocab: dict[str, int] = {}
         self.idf: Optional[np.ndarray] = None
 
-    def _index_prefix(self, window_size: int, horizon_days: int) -> Path:
+    def _index_prefix(self, window_size: int, horizon_days: int, interval: str = "1d") -> Path:
+        itv = interval.strip().lower().replace("/", "")
+        return self.index_dir / f"btc_{itv}_w{window_size}_h{horizon_days}"
+
+    def _legacy_index_prefix(self, window_size: int, horizon_days: int) -> Path:
+        # Pre-interval indexes (daily only)
         return self.index_dir / f"btc_w{window_size}_h{horizon_days}"
+
+    def _resolve_prefix(self, window_size: int, horizon_days: int, interval: str = "1d") -> Path:
+        primary = self._index_prefix(window_size, horizon_days, interval=interval)
+        if Path(f"{primary}_meta.json").exists():
+            return primary
+        if interval.strip().lower() == "1d":
+            legacy = self._legacy_index_prefix(window_size, horizon_days)
+            if Path(f"{legacy}_meta.json").exists():
+                return legacy
+        return primary
 
     def _compute_llm_embeddings(self, texts: list[str]) -> np.ndarray:
         from openai import OpenAI
@@ -121,7 +146,13 @@ class TrendRAGStore:
         norms = np.linalg.norm(mat, axis=1, keepdims=True) + 1e-8
         return mat / norms
 
-    def build(self, windows: list[TrendWindow], window_size: int, horizon_days: int) -> None:
+    def build(
+        self,
+        windows: list[TrendWindow],
+        window_size: int,
+        horizon_days: int,
+        interval: str = "1d",
+    ) -> None:
         """Build and persist the hybrid vector index."""
         if not windows:
             raise ValueError("Cannot build index from an empty list of windows.")
@@ -143,14 +174,15 @@ class TrendRAGStore:
             self.text_matrix = self._fit_tfidf(texts)
             self.embedding_mode = "tfidf"
 
-        self.save(window_size, horizon_days)
+        self.save(window_size, horizon_days, interval=interval)
 
-    def save(self, window_size: int, horizon_days: int) -> None:
-        prefix = self._index_prefix(window_size, horizon_days)
+    def save(self, window_size: int, horizon_days: int, interval: str = "1d") -> None:
+        prefix = self._index_prefix(window_size, horizon_days, interval=interval)
         meta_path = Path(f"{prefix}_meta.json")
         vec_path = Path(f"{prefix}_vectors.npz")
 
         payload = {
+            "interval": interval,
             "embedding_mode": self.embedding_mode,
             "vocab": self.vocab,
             "windows": [w.to_dict() for w in self.windows],
@@ -165,16 +197,18 @@ class TrendRAGStore:
             arrays["idf"] = self.idf
         np.savez_compressed(vec_path, **arrays)
 
-    def exists(self, window_size: int, horizon_days: int) -> bool:
-        prefix = self._index_prefix(window_size, horizon_days)
+    def exists(self, window_size: int, horizon_days: int, interval: str = "1d") -> bool:
+        prefix = self._resolve_prefix(window_size, horizon_days, interval=interval)
         return Path(f"{prefix}_meta.json").exists() and Path(f"{prefix}_vectors.npz").exists()
 
-    def load(self, window_size: int, horizon_days: int) -> None:
-        prefix = self._index_prefix(window_size, horizon_days)
+    def load(self, window_size: int, horizon_days: int, interval: str = "1d") -> None:
+        prefix = self._resolve_prefix(window_size, horizon_days, interval=interval)
         meta_path = Path(f"{prefix}_meta.json")
         vec_path = Path(f"{prefix}_vectors.npz")
         if not meta_path.exists() or not vec_path.exists():
-            raise FileNotFoundError(f"RAG index not found for window={window_size}, horizon={horizon_days}.")
+            raise FileNotFoundError(
+                f"RAG index not found for interval={interval}, window={window_size}, horizon={horizon_days}."
+            )
 
         payload = json.loads(meta_path.read_text(encoding="utf-8"))
         self.embedding_mode = payload.get("embedding_mode", "tfidf")
@@ -243,12 +277,14 @@ class TrendRAGStore:
 
         scored_candidates.sort(key=lambda m: m.combined_score, reverse=True)
 
-        # Non-Maximum Suppression by date so we return distinct historical episodes
+        # Non-Maximum Suppression by timestamp so we return distinct historical episodes.
+        # min_gap_days is calendar days; compare via absolute seconds for 4h stamps.
+        min_gap_seconds = max(0, int(min_gap_days)) * 24 * 3600
         selected: list[RetrievalMatch] = []
         selected_dates: list[datetime] = []
         for match in scored_candidates:
-            cand_end = datetime.strptime(match.window.end_date, "%Y-%m-%d")
-            if all(abs((cand_end - dt).days) >= min_gap_days for dt in selected_dates):
+            cand_end = _parse_window_ts(match.window.end_date)
+            if all(abs((cand_end - dt).total_seconds()) >= min_gap_seconds for dt in selected_dates):
                 selected.append(match)
                 selected_dates.append(cand_end)
             if len(selected) >= top_k:

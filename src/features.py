@@ -8,6 +8,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .config import bars_per_day, normalize_interval
+
 
 @dataclass
 class TrendWindow:
@@ -132,12 +134,17 @@ def _classify_regime(
     return "高波动宽幅震荡" if volatility_pct >= 3.5 else "缩量横盘整理"
 
 
+def _date_fmt(interval: str) -> str:
+    return "%Y-%m-%d" if normalize_interval(interval) == "1d" else "%Y-%m-%d %H:%M"
+
+
 def _build_single_window(
     df: pd.DataFrame,
     start_idx: int,
     window_size: int,
     horizon_days: int,
     include_future: bool,
+    interval: str = "1d",
 ) -> TrendWindow:
     end_idx = start_idx + window_size - 1
     seg = df.iloc[start_idx : end_idx + 1]
@@ -200,9 +207,14 @@ def _build_single_window(
     t_norm = tech_features / (np.linalg.norm(tech_features) + 1e-8) * 0.52
     shape_vector = np.concatenate([z_norm, t_norm]).tolist()
 
-    start_date_str = pd.Timestamp(seg.iloc[0]["date"]).strftime("%Y-%m-%d")
-    end_date_str = pd.Timestamp(seg.iloc[-1]["date"]).strftime("%Y-%m-%d")
+    fmt = _date_fmt(interval)
+    start_date_str = pd.Timestamp(seg.iloc[0]["date"]).strftime(fmt)
+    end_date_str = pd.Timestamp(seg.iloc[-1]["date"]).strftime(fmt)
     window_id = f"{start_date_str}_{end_date_str}"
+    itv = normalize_interval(interval)
+    bpd = bars_per_day(itv)
+    approx_days = window_size / bpd
+    bar_label = "天" if itv == "1d" else f"根{itv}K线≈{approx_days:.1f}天"
 
     # Future outcomes for historical windows
     future_returns: dict[str, float] = {}
@@ -210,16 +222,22 @@ def _build_single_window(
     future_max_upside: float | None = None
     future_max_dd: float | None = None
 
-    if include_future and end_idx + horizon_days < len(df):
-        fut_closes = df.iloc[end_idx + 1 : end_idx + 1 + horizon_days]["close"].to_numpy(dtype=float)
-        future_norm_path = ((fut_closes / end_price - 1.0) * 100.0).tolist()
-        for d in (7, 14, 30):
-            if d <= len(fut_closes):
-                future_returns[f"{d}d"] = round(float((fut_closes[d - 1] / end_price - 1.0) * 100.0), 2)
-        if f"{horizon_days}d" not in future_returns and len(fut_closes) > 0:
-            future_returns[f"{horizon_days}d"] = round(float((fut_closes[-1] / end_price - 1.0) * 100.0), 2)
-        future_max_upside = round(float((fut_closes.max() / end_price - 1.0) * 100.0), 2)
-        future_max_dd = round(float((fut_closes.min() / end_price - 1.0) * 100.0), 2)
+    # Look far enough ahead for calendar 7/14/30d checkpoints even when horizon_days is shorter.
+    calendar_need = 30 * bpd
+    look_ahead = max(horizon_days, calendar_need)
+    if include_future and end_idx + 1 < len(df):
+        fut_closes = df.iloc[end_idx + 1 : end_idx + 1 + look_ahead]["close"].to_numpy(dtype=float)
+        path_closes = fut_closes[:horizon_days] if len(fut_closes) >= horizon_days else fut_closes
+        future_norm_path = ((path_closes / end_price - 1.0) * 100.0).tolist() if len(path_closes) else []
+        for calendar_days in (7, 14, 30):
+            bars = int(calendar_days * bpd)
+            if bars <= len(fut_closes):
+                future_returns[f"{calendar_days}d"] = round(
+                    float((fut_closes[bars - 1] / end_price - 1.0) * 100.0), 2
+                )
+        if path_closes.size > 0:
+            future_max_upside = round(float((path_closes.max() / end_price - 1.0) * 100.0), 2)
+            future_max_dd = round(float((path_closes.min() / end_price - 1.0) * 100.0), 2)
 
     rsi_state = "超买" if rsi_end >= 70 else ("超卖" if rsi_end <= 30 else "中性")
     macd_state = "多头动能增强" if macd_hist_end > 0.1 else ("空头动能主导" if macd_hist_end < -0.1 else "动能走平")
@@ -228,12 +246,12 @@ def _build_single_window(
     )
 
     summary_text = (
-        f"区间 {start_date_str} 至 {end_date_str}（{window_size}天）："
+        f"区间 {start_date_str} 至 {end_date_str}（{window_size}{bar_label}，周期 {itv}）："
         f"形态属于【{regime_label}】，价格从 ${start_price:,.0f} 变动至 ${end_price:,.0f}（涨跌幅 {period_return_pct:+.2f}%），"
-        f"期间最大回撤 {max_drawdown_pct:.2f}%，日均波动率 {volatility_pct:.2f}%。"
+        f"期间最大回撤 {max_drawdown_pct:.2f}%，波动率 {volatility_pct:.2f}%。"
         f"期末技术面：RSI(14)={rsi_end:.1f}（{rsi_state}），MACD柱状图 {macd_state}，"
         f"价格处于{ma_trend}（偏离MA20 {ma20_dist_pct:+.1f}%，偏离MA50 {ma50_dist_pct:+.1f}%，偏离MA200 {ma200_dist_pct:+.1f}%），"
-        f"布林带分位 {bb_position:.2f}，近5日量比 {volume_ratio:.2f}。"
+        f"布林带分位 {bb_position:.2f}，近5根量比 {volume_ratio:.2f}。"
     )
 
     return TrendWindow(
@@ -269,13 +287,22 @@ def build_historical_windows(
     window_size: int = 30,
     horizon_days: int = 30,
     stride: int = 3,
+    interval: str = "1d",
 ) -> tuple[list[TrendWindow], TrendWindow]:
-    """Build all historical windows (with known forward outcomes) plus the latest query window."""
+    """Build all historical windows (with known forward outcomes) plus the latest query window.
+
+    `window_size` / `horizon_days` / `stride` are measured in bars of `interval`
+    (for 1d, one bar equals one day; for 4h, 6 bars equal one day).
+    """
+    itv = normalize_interval(interval)
     enriched = add_technical_indicators(df)
     total_len = len(enriched)
-    if total_len < window_size + horizon_days + 5:
+    # Need room for the window itself plus calendar 30d forward stats when possible.
+    min_forward = max(horizon_days, 30 * bars_per_day(itv))
+    if total_len < window_size + min_forward + 5:
         raise ValueError(
-            f"Not enough historical rows ({total_len}) for window_size={window_size} and horizon_days={horizon_days}."
+            f"Not enough historical rows ({total_len}) for window_size={window_size}, "
+            f"horizon_days={horizon_days}, interval={itv}."
         )
 
     # Current query window = the most recent `window_size` bars
@@ -285,11 +312,12 @@ def build_historical_windows(
         window_size=window_size,
         horizon_days=horizon_days,
         include_future=False,
+        interval=itv,
     )
 
-    # Historical windows must end at least `horizon_days` before the end of data,
+    # Historical windows must end at least `min_forward` bars before the end of data,
     # and should not overlap with the current query window.
-    max_hist_end_idx = min(total_len - horizon_days - 1, total_len - window_size - 1)
+    max_hist_end_idx = min(total_len - min_forward - 1, total_len - window_size - 1)
     max_start_idx = max_hist_end_idx - window_size + 1
 
     historical_windows: list[TrendWindow] = []
@@ -300,6 +328,7 @@ def build_historical_windows(
             window_size=window_size,
             horizon_days=horizon_days,
             include_future=True,
+            interval=itv,
         )
         historical_windows.append(w)
 
