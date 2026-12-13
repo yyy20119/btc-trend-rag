@@ -6,15 +6,17 @@
 
 ## 核心特性
 
-- **多周期 K 线**：支持 `1d` 日线与 `4h` 四小时线（缓存为 `data/BTCUSDT_1d.csv` / `data/BTCUSDT_4h.csv`，索引按周期隔离）。
+- **多周期 K 线**：支持 `1d` / `4h` / `1h` / `15m`（缓存为 `data/BTCUSDT_{interval}.csv`，索引按周期隔离）。
 - **实时历史行情拉取与缓存**：自动从 Binance 公开接口拉取 OHLCV（`1d` 失败时可回退 CryptoCompare）。`update` / `--refresh` 时按本地最后一根 K 线**增量补拉**并合并去重；无缓存时才全量拉取。
 - **Hybrid RAG 混合检索**：
   - **定量形态向量**：Z-Score 标准化价格曲线 + 技术指标（MA20/50/200 偏离度、RSI14、MACD、布林带分位、波动率、量比）。
   - **DTW 形态重排**：使用动态时间规整（Dynamic Time Warping）精排走势几何相似度。
-  - **语义文本检索**：本地中英文 TF-IDF 向量（零外部依赖），并支持切换为 OpenAI 兼容 Embedding 模型。
+  - **语义文本检索**：默认本地中英文 TF-IDF；可切换为 LlamaIndex + 本地中文 Embedding（默认 `BAAI/bge-small-zh-v1.5`）。
+  - **FAISS 粗排**（可选）：`IndexFlatIP` 加速形态 / 语义近邻候选召回；未安装时回退 numpy。
   - **时间去重（NMS）**：确保返回的 Top-K 历史走势来自不同的历史周期，而非相邻重叠的几天。
 - **RAG 投资建议生成**：
   - 支持任意 OpenAI 兼容大模型（OpenAI / DeepSeek / 通义千问 / Ollama 等）。
+  - **LlamaIndex** 负责本地语义 Embedding；**LangChain** 负责报告合成；**LangGraph** 负责 LLM / 量化兜底路由与重试。
   - 未配置 API Key 时自动使用内置的**量化统计模式**生成完整报告。
 - **CLI + Streamlit Web 看板 + 走势叠加图**：一键生成当前走势与历史 Top-K 走势（含未来路径和中位预测曲线）的对比图。
 
@@ -30,8 +32,10 @@ btc-trend-rag/
 │   ├── config.py        # 环境变量与参数配置
 │   ├── data_fetcher.py  # BTC 历史行情拉取与本地缓存
 │   ├── features.py      # 技术指标计算、滑动窗口切片与后续收益统计
-│   ├── rag_store.py     # Hybrid RAG 向量索引、DTW 重排与 NMS 检索
-│   ├── advisor.py       # RAG 上下文构建与 LLM/量化投资建议生成
+│   ├── rag_store.py     # Hybrid RAG 向量索引、FAISS 粗排、DTW 重排与 NMS 检索
+│   ├── llama_layer.py   # LlamaIndex 语义 Embedding 适配层
+│   ├── advisor.py       # RAG 上下文构建与 LangChain/量化投资建议生成
+│   ├── agent_graph.py   # LangGraph 建议生成状态机
 │   └── visualizer.py    # 历史相似走势对比图绘制
 └── tests/
     └── test_pipeline.py # 端到端单元测试
@@ -67,9 +71,10 @@ python main.py update
 # 检索与当前最相似的 Top-5 历史走势、生成投资建议并输出对比图
 python main.py analyze --window 30 --top-k 5
 
-# 使用 4 小时 K 线（默认 window=42≈7天，horizon=180≈30天）
+# 使用 4 小时 / 1 小时 / 15 分钟 K 线
 python main.py update --interval 4h
-python main.py analyze --interval 4h --top-k 5
+python main.py analyze --interval 1h --top-k 5
+python main.py analyze --interval 15m --top-k 5
 ```
 
 ### 4. 启动交互式 Web 看板

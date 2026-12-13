@@ -292,7 +292,7 @@ def build_historical_windows(
     """Build all historical windows (with known forward outcomes) plus the latest query window.
 
     `window_size` / `horizon_days` / `stride` are measured in bars of `interval`
-    (for 1d, one bar equals one day; for 4h, 6 bars equal one day).
+    (for 1d, one bar equals one day; for 4h/1h/15m, bars_per_day() scales calendar stats).
     """
     itv = normalize_interval(interval)
     enriched = add_technical_indicators(df)

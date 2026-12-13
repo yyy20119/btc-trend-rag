@@ -12,7 +12,14 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
-SUPPORTED_INTERVALS = ("1d", "4h")
+SUPPORTED_INTERVALS = ("1d", "4h", "1h", "15m")
+
+_BARS_PER_DAY = {
+    "1d": 1,
+    "4h": 6,
+    "1h": 24,
+    "15m": 96,
+}
 
 
 def normalize_interval(interval: str | None) -> str:
@@ -25,11 +32,7 @@ def normalize_interval(interval: str | None) -> str:
 def bars_per_day(interval: str) -> int:
     """How many candles equal one calendar day for the given interval."""
     itv = normalize_interval(interval)
-    if itv == "1d":
-        return 1
-    if itv == "4h":
-        return 6
-    raise ValueError(f"Unsupported interval: {interval}")
+    return _BARS_PER_DAY[itv]
 
 
 def interval_defaults(interval: str) -> dict[str, int]:
@@ -41,6 +44,20 @@ def interval_defaults(interval: str) -> dict[str, int]:
             "horizon_days": 180,  # ~30 days forward so 7d/14d/30d stats are available
             "stride": 6,          # ~1 day
             "min_gap_days": 7,    # calendar-day NMS gap
+        }
+    if itv == "1h":
+        return {
+            "window_size": 168,   # ~7 days of 1h bars
+            "horizon_days": 720,  # ~30 days forward
+            "stride": 24,         # ~1 day
+            "min_gap_days": 7,
+        }
+    if itv == "15m":
+        return {
+            "window_size": 192,    # ~2 days of 15m bars (intraday-focused)
+            "horizon_days": 2880,  # ~30 days forward so 7d/14d/30d stats are available
+            "stride": 96,          # ~1 day
+            "min_gap_days": 3,
         }
     return {
         "window_size": 30,
@@ -68,14 +85,19 @@ class Settings:
     stride: int = 3
     min_gap_days: int = 21  # NMS gap between retrieved historical windows (calendar days)
 
-    # LLM / Embedding config (OpenAI-compatible)
+    # Chat LLM (OpenAI-compatible: OpenAI / DeepSeek / Qwen / Ollama, etc.)
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "").strip()
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip()
     openai_model: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
-    openai_embedding_model: str = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small").strip()
-    use_llm_embeddings: bool = os.getenv("USE_LLM_EMBEDDINGS", "false").lower() in ("1", "true", "yes")
     # Public deployments should keep this off so visitors cannot spend the owner's API quota
     enable_llm: bool = os.getenv("ENABLE_LLM", "false").lower() in ("1", "true", "yes")
+
+    # Local semantic embeddings via LlamaIndex HuggingFace (independent of chat API)
+    use_llm_embeddings: bool = os.getenv("USE_LLM_EMBEDDINGS", "false").lower() in ("1", "true", "yes")
+    local_embedding_model: str = os.getenv(
+        "LOCAL_EMBEDDING_MODEL",
+        "BAAI/bge-small-zh-v1.5",
+    ).strip()
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

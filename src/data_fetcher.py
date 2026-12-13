@@ -12,9 +12,11 @@ import requests
 
 from .config import normalize_interval, settings
 
+# Prefer data-api.binance.vision first: api.binance.com often times out / rate-limits in CN
+# and an empty/short page was previously treated as end-of-history (e.g. 1h cache stuck in 2019).
 BINANCE_KLINES_URLS = [
-    "https://api.binance.com/api/v3/klines",
     "https://data-api.binance.vision/api/v3/klines",
+    "https://api.binance.com/api/v3/klines",
 ]
 CRYPTOCOMPARE_DAILY_URL = "https://min-api.cryptocompare.com/data/v2/histoday"
 BINANCE_BTC_LISTING_MS = int(datetime(2017, 8, 17, tzinfo=timezone.utc).timestamp() * 1000)
@@ -52,43 +54,69 @@ def _fetch_binance_klines(
     symbol: str = "BTCUSDT",
     interval: str = "1d",
     start_ms: Optional[int] = None,
-    timeout: int = 15,
+    timeout: int = 30,
 ) -> pd.DataFrame:
-    """Paginate Binance public klines endpoint (no API key required)."""
+    """Paginate Binance public klines endpoint (no API key required).
+
+    Accumulates pages across endpoint failover so a mid-history timeout/empty
+    response on one host does not truncate the series.
+    """
     cursor_ms = start_ms if start_ms is not None else BINANCE_BTC_LISTING_MS
     now_ms = int(time.time() * 1000)
+    # Only treat a short/empty page as EOF when the cursor is already near "now".
+    near_now_ms = 2 * 24 * 3600 * 1000
 
     all_rows: list[list] = []
     last_error: Optional[Exception] = None
+    url_count = len(BINANCE_KLINES_URLS)
+    url_idx = 0
+    failures_at_cursor = 0
+    max_failures_at_cursor = max(6, url_count * 3)
 
-    for base_url in BINANCE_KLINES_URLS:
-        all_rows.clear()
-        current_start = cursor_ms
+    while cursor_ms < now_ms:
+        base_url = BINANCE_KLINES_URLS[url_idx]
+        params = {
+            "symbol": symbol,
+            "interval": interval,
+            "startTime": cursor_ms,
+            "limit": 1000,
+        }
         try:
-            while current_start < now_ms:
-                params = {
-                    "symbol": symbol,
-                    "interval": interval,
-                    "startTime": current_start,
-                    "limit": 1000,
-                }
-                resp = requests.get(base_url, params=params, timeout=timeout)
-                resp.raise_for_status()
-                batch = resp.json()
-                if not batch:
-                    break
-                all_rows.extend(batch)
-                last_open_time = int(batch[-1][0])
-                if len(batch) < 1000 or last_open_time <= current_start:
-                    break
-                current_start = last_open_time + 1
-                time.sleep(0.1)
+            resp = requests.get(base_url, params=params, timeout=timeout)
+            resp.raise_for_status()
+            batch = resp.json()
+            if not isinstance(batch, list):
+                raise RuntimeError(f"Unexpected Binance payload type: {type(batch)}")
+            if not batch:
+                raise RuntimeError(f"Empty kline page from {base_url} at cursor={cursor_ms}")
 
-            if all_rows:
+            last_open_time = int(batch[-1][0])
+            if last_open_time <= cursor_ms:
                 break
+
+            all_rows.extend(batch)
+            cursor_ms = last_open_time + 1
+            failures_at_cursor = 0
+
+            if len(batch) < 1000:
+                # Genuine tail near present; mid-history short pages are treated as transient.
+                if now_ms - last_open_time <= near_now_ms:
+                    break
+                raise RuntimeError(
+                    f"Premature short page ({len(batch)}) far from now at {last_open_time}"
+                )
+            time.sleep(0.05)
         except Exception as exc:
             last_error = exc
-            continue
+            failures_at_cursor += 1
+            if failures_at_cursor >= max_failures_at_cursor:
+                if all_rows and (now_ms - cursor_ms) <= near_now_ms:
+                    break
+                raise RuntimeError(
+                    f"Failed to fetch klines from Binance near cursor={cursor_ms}: {last_error}"
+                ) from last_error
+            url_idx = (url_idx + 1) % url_count
+            time.sleep(min(2.0, 0.25 * failures_at_cursor))
 
     if not all_rows:
         raise RuntimeError(f"Failed to fetch klines from Binance: {last_error}")

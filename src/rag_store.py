@@ -2,8 +2,11 @@
 
 Combines:
 1. Quantitative shape + technical indicator vector similarity (cosine similarity + optional DTW).
-2. Semantic text similarity (OpenAI-compatible embeddings when enabled, or lightweight local n-gram TF-IDF).
+2. Semantic text similarity (local HuggingFace embeddings when enabled, or lightweight n-gram TF-IDF).
 3. Non-Maximum Suppression (NMS) across dates to return distinct historical market regimes.
+
+Optional accelerator (graceful fallback when the package is missing):
+- FAISS IndexFlatIP for shape / semantic coarse candidate search.
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
@@ -71,6 +74,32 @@ def _parse_window_ts(value: str) -> datetime:
     raise ValueError(f"Unrecognized window timestamp: {value!r}")
 
 
+def faiss_available() -> bool:
+    try:
+        import faiss  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _build_faiss_ip_index(matrix: np.ndarray) -> Any:
+    """L2-normalized rows → IndexFlatIP search equals cosine similarity."""
+    import faiss
+
+    mat = np.ascontiguousarray(matrix.astype(np.float32))
+    index = faiss.IndexFlatIP(mat.shape[1])
+    index.add(mat)
+    return index
+
+
+def _faiss_top_indices(index: Any, query_vec: np.ndarray, k: int) -> list[int]:
+    q = np.ascontiguousarray(query_vec.reshape(1, -1).astype(np.float32))
+    k = max(1, min(int(k), int(index.ntotal)))
+    _scores, idxs = index.search(q, k)
+    return [int(i) for i in idxs[0] if int(i) >= 0]
+
+
 class TrendRAGStore:
     """Persistent hybrid vector index for historical BTC trend windows."""
 
@@ -84,6 +113,10 @@ class TrendRAGStore:
         self.embedding_mode: str = "tfidf"
         self.vocab: dict[str, int] = {}
         self.idf: Optional[np.ndarray] = None
+        self._faiss_shape: Any = None
+        self._faiss_text: Any = None
+        self._active_interval: str = "1d"
+        self._candidate_backend: str = "numpy"
 
     def _index_prefix(self, window_size: int, horizon_days: int, interval: str = "1d") -> Path:
         itv = interval.strip().lower().replace("/", "")
@@ -103,19 +136,60 @@ class TrendRAGStore:
                 return legacy
         return primary
 
-    def _compute_llm_embeddings(self, texts: list[str]) -> np.ndarray:
-        from openai import OpenAI
+    def _rebuild_faiss_indexes(self) -> None:
+        self._faiss_shape = None
+        self._faiss_text = None
+        if not faiss_available():
+            return
+        if self.shape_matrix is None or self.text_matrix is None:
+            return
+        try:
+            self._faiss_shape = _build_faiss_ip_index(self.shape_matrix)
+            self._faiss_text = _build_faiss_ip_index(self.text_matrix)
+        except Exception:
+            self._faiss_shape = None
+            self._faiss_text = None
 
-        client = OpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url)
-        embeddings: list[list[float]] = []
-        batch_size = 64
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i : i + batch_size]
-            resp = client.embeddings.create(model=settings.openai_embedding_model, input=batch)
-            embeddings.extend([item.embedding for item in resp.data])
-        mat = np.asarray(embeddings, dtype=np.float32)
-        norms = np.linalg.norm(mat, axis=1, keepdims=True) + 1e-8
-        return mat / norms
+    def _candidate_indices(
+        self,
+        q_shape: np.ndarray,
+        q_text: np.ndarray,
+        raw_combined: np.ndarray,
+        candidate_count: int,
+    ) -> np.ndarray:
+        """Prefer FAISS shape/text coarse search; fall back to numpy argsort."""
+        pool: set[int] = set()
+
+        if self._faiss_shape is not None and self._faiss_text is not None:
+            try:
+                pool.update(_faiss_top_indices(self._faiss_shape, q_shape, candidate_count))
+                pool.update(_faiss_top_indices(self._faiss_text, q_text, candidate_count))
+            except Exception:
+                pool.clear()
+
+        if not pool:
+            self._candidate_backend = "numpy"
+            return np.argsort(raw_combined)[::-1][:candidate_count]
+
+        if len(pool) < candidate_count:
+            for idx in np.argsort(raw_combined)[::-1]:
+                pool.add(int(idx))
+                if len(pool) >= candidate_count:
+                    break
+
+        ranked = sorted(pool, key=lambda i: float(raw_combined[i]), reverse=True)[:candidate_count]
+        self._candidate_backend = "faiss"
+        return np.asarray(ranked, dtype=int)
+
+    def _compute_llm_embeddings(self, texts: list[str]) -> np.ndarray:
+        """Semantic embeddings via local LlamaIndex HuggingFace model."""
+        from .llama_layer import embed_texts, llama_available
+
+        if not llama_available():
+            raise RuntimeError(
+                "llama-index-embeddings-huggingface is required when USE_LLM_EMBEDDINGS is enabled."
+            )
+        return embed_texts(texts)
 
     def _fit_tfidf(self, texts: list[str]) -> np.ndarray:
         tokenized = [_tokenize_zh_en(t) for t in texts]
@@ -163,10 +237,10 @@ class TrendRAGStore:
         self.shape_matrix = shape_mat / shape_norms
 
         texts = [w.summary_text for w in windows]
-        if settings.use_llm_embeddings and settings.openai_api_key:
+        if settings.use_llm_embeddings:
             try:
                 self.text_matrix = self._compute_llm_embeddings(texts)
-                self.embedding_mode = "openai"
+                self.embedding_mode = "llamaindex"
             except Exception:
                 self.text_matrix = self._fit_tfidf(texts)
                 self.embedding_mode = "tfidf"
@@ -174,6 +248,8 @@ class TrendRAGStore:
             self.text_matrix = self._fit_tfidf(texts)
             self.embedding_mode = "tfidf"
 
+        self._active_interval = interval
+        self._rebuild_faiss_indexes()
         self.save(window_size, horizon_days, interval=interval)
 
     def save(self, window_size: int, horizon_days: int, interval: str = "1d") -> None:
@@ -186,6 +262,9 @@ class TrendRAGStore:
             "embedding_mode": self.embedding_mode,
             "vocab": self.vocab,
             "windows": [w.to_dict() for w in self.windows],
+            "vector_backends": {
+                "faiss": faiss_available(),
+            },
         }
         meta_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
@@ -214,11 +293,13 @@ class TrendRAGStore:
         self.embedding_mode = payload.get("embedding_mode", "tfidf")
         self.vocab = payload.get("vocab", {})
         self.windows = [TrendWindow.from_dict(w) for w in payload["windows"]]
+        self._active_interval = payload.get("interval", interval)
 
         npz = np.load(vec_path)
         self.shape_matrix = npz["shape_matrix"]
         self.text_matrix = npz["text_matrix"]
         self.idf = npz["idf"] if "idf" in npz.files else None
+        self._rebuild_faiss_indexes()
 
     def retrieve(
         self,
@@ -237,7 +318,7 @@ class TrendRAGStore:
         q_shape = q_shape / (np.linalg.norm(q_shape) + 1e-8)
         shape_scores = self.shape_matrix @ q_shape
 
-        if self.embedding_mode == "openai" and settings.openai_api_key:
+        if self.embedding_mode == "llamaindex":
             q_text = self._compute_llm_embeddings([query.summary_text])[0]
         else:
             q_text = self._transform_tfidf([query.summary_text])[0]
@@ -248,9 +329,9 @@ class TrendRAGStore:
         sem_norm = (semantic_scores + 1.0) / 2.0
         raw_combined = shape_weight * shape_norm + semantic_weight * sem_norm
 
-        # Candidate pool for optional DTW refinement
+        # Candidate pool: FAISS shape/text coarse search, then DTW refine.
         candidate_count = min(len(self.windows), max(top_k * 12, 60))
-        candidate_indices = np.argsort(raw_combined)[::-1][:candidate_count]
+        candidate_indices = self._candidate_indices(q_shape, q_text, raw_combined, candidate_count)
 
         q_z = _z_normalize(query.normalized_closes)
         scored_candidates: list[RetrievalMatch] = []

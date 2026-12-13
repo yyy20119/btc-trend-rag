@@ -168,13 +168,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--window",
         type=int,
         default=None,
-        help="走势窗口长度（按K线根数；1d 默认30，4h 默认42≈7天）",
+        help="走势窗口长度（按K线根数；按周期默认：1d=30，4h=42，1h=168，15m=192）",
     )
     p_upd.add_argument(
         "--horizon",
         type=int,
         default=None,
-        help="后续观察长度（按K线根数；1d 默认30，4h 默认180≈30天）",
+        help="后续观察长度（按K线根数；按周期默认：1d=30，4h=180，1h=720，15m=2880）",
     )
     p_upd.add_argument("--stride", type=int, default=None, help="滑动步长（按K线根数）")
     p_upd.set_defaults(func=cmd_update)
@@ -192,13 +192,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--window",
         type=int,
         default=None,
-        help="当前对比窗口长度（按K线根数；1d 默认30，4h 默认42≈7天）",
+        help="当前对比窗口长度（按K线根数；按周期默认：1d=30，4h=42，1h=168，15m=192）",
     )
     p_ana.add_argument(
         "--horizon",
         type=int,
         default=None,
-        help="历史后续观察长度（按K线根数；1d 默认30，4h 默认180≈30天）",
+        help="历史后续观察长度（按K线根数；按周期默认：1d=30，4h=180，1h=720，15m=2880）",
     )
     p_ana.add_argument("--stride", type=int, default=None, help="滑动步长（按K线根数）")
     p_ana.add_argument("--top-k", type=int, default=settings.top_k, help="返回最相似的历史片段数量，默认 5")

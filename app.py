@@ -51,7 +51,7 @@ with st.sidebar:
         index=list(SUPPORTED_INTERVALS).index(settings.interval)
         if settings.interval in SUPPORTED_INTERVALS
         else 0,
-        help="1d=日线；4h=4小时线（窗口/观察期按K线根数，内部仍统计日历 7/14/30 日收益）",
+        help="1d=日线；4h=4小时；1h=1小时；15m=15分钟（窗口/观察期按K线根数，内部仍统计日历 7/14/30 日收益）",
     )
     defaults = interval_defaults(interval)
     bpd = bars_per_day(interval)
@@ -113,7 +113,7 @@ with st.sidebar:
 
 # Top metrics
 approx_days = window_size / bpd
-col1, col2, col3, col4 = st.columns(4)
+col1, col2, col3 = st.columns(3)
 col1.metric(
     "当前价格 (USD)",
     f"${current_window.end_price:,.2f}",
@@ -121,12 +121,22 @@ col1.metric(
 )
 col2.metric("当前形态", current_window.regime_label)
 col3.metric("RSI(14)", f"{current_window.rsi_end:.1f}")
-stat_30d = result["stats"].horizons.get("30d") or result["stats"].horizons.get("14d") or result["stats"].horizons.get("7d") or {}
-col4.metric(
-    "历史相似样本后续胜率",
-    f"{stat_30d.get('win_rate', 0):.1f}%",
-    f"中位收益 {stat_30d.get('median', 0):+.2f}%",
-)
+
+win_cols = st.columns(3)
+for col, key, label in zip(
+    win_cols,
+    ("7d", "14d", "30d"),
+    ("后续+7天胜率", "后续+14天胜率", "后续+30天胜率"),
+):
+    h_stat = result["stats"].horizons.get(key) or {}
+    if h_stat:
+        col.metric(
+            label,
+            f"{h_stat.get('win_rate', 0):.1f}%",
+            f"中位收益 {h_stat.get('median', 0):+.2f}%",
+        )
+    else:
+        col.metric(label, "N/A", "样本不足")
 
 # Chart
 chart_path = plot_analog_comparison(current_window, matches, interval=interval)
