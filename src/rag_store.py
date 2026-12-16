@@ -44,16 +44,65 @@ def _tokenize_zh_en(text: str) -> list[str]:
     return words + zh_chars + bigrams
 
 
+def _dtw_distances(query: np.ndarray, series: np.ndarray) -> np.ndarray:
+    """DTW distance from one series to each row. Rows must match the query length."""
+    query = np.asarray(query, dtype=float)
+    series = np.asarray(series, dtype=float)
+    if series.size == 0:
+        return np.zeros(0, dtype=float)
+    count, width = series.shape
+    inf = np.inf
+    prev = np.full((count, width + 1), inf)
+    prev[:, 0] = 0.0
+    for value in query:
+        cost = np.abs(series - value)
+        curr = np.full((count, width + 1), inf)
+        for column in range(width):
+            curr[:, column + 1] = cost[:, column] + np.minimum(
+                np.minimum(prev[:, column + 1], curr[:, column]),
+                prev[:, column],
+            )
+        prev = curr
+    return prev[:, width] / max(len(query), width)
+
+
 def _dtw_distance(seq_a: np.ndarray, seq_b: np.ndarray) -> float:
     """Compute Dynamic Time Warping distance between two 1D normalized series."""
-    n, m = len(seq_a), len(seq_b)
-    dtw = np.full((n + 1, m + 1), np.inf, dtype=float)
-    dtw[0, 0] = 0.0
-    for i in range(1, n + 1):
-        for j in range(1, m + 1):
-            cost = abs(seq_a[i - 1] - seq_b[j - 1])
-            dtw[i, j] = cost + min(dtw[i - 1, j], dtw[i, j - 1], dtw[i - 1, j - 1])
-    return float(dtw[n, m] / max(n, m))
+    left = np.asarray(seq_a, dtype=float)
+    right = np.asarray(seq_b, dtype=float)
+    if left.shape != right.shape or left.ndim != 1:
+        n, m = len(left), len(right)
+        dtw = np.full((n + 1, m + 1), np.inf, dtype=float)
+        dtw[0, 0] = 0.0
+        for i in range(1, n + 1):
+            for j in range(1, m + 1):
+                cost = abs(float(left[i - 1]) - float(right[j - 1]))
+                dtw[i, j] = cost + min(dtw[i - 1, j], dtw[i, j - 1], dtw[i - 1, j - 1])
+        return float(dtw[n, m] / max(n, m))
+    return float(_dtw_distances(left, right.reshape(1, -1))[0])
+
+
+def _batch_dtw(windows: list, indices, query: np.ndarray) -> dict[int, float]:
+    """DTW of the query against each candidate. Equal-length rows share one pass."""
+    grouped: dict[int, list[int]] = {}
+    for idx in indices:
+        length = len(windows[int(idx)].normalized_closes)
+        grouped.setdefault(length, []).append(int(idx))
+    distances: dict[int, float] = {}
+    for length, group in grouped.items():
+        if length != len(query):
+            for idx in group:
+                distances[idx] = _dtw_distance(query, _z_normalize(windows[idx].normalized_closes))
+            continue
+        rows = np.asarray([windows[idx].normalized_closes for idx in group], dtype=float)
+        mean = rows.mean(axis=1, keepdims=True)
+        std = rows.std(axis=1, keepdims=True)
+        normalized = np.zeros_like(rows)
+        np.divide(rows - mean, std, out=normalized, where=std >= 1e-8)
+        found = _dtw_distances(query, normalized)
+        for idx, distance in zip(group, found):
+            distances[idx] = float(distance)
+    return distances
 
 
 def _z_normalize(values: list[float]) -> np.ndarray:
@@ -334,10 +383,11 @@ class TrendRAGStore:
         candidate_indices = self._candidate_indices(q_shape, q_text, raw_combined, candidate_count)
 
         q_z = _z_normalize(query.normalized_closes)
+        dtw_by_index = _batch_dtw(self.windows, candidate_indices, q_z) if use_dtw_rerank else {}
         scored_candidates: list[RetrievalMatch] = []
         for idx in candidate_indices:
             win = self.windows[int(idx)]
-            dtw_dist = _dtw_distance(q_z, _z_normalize(win.normalized_closes)) if use_dtw_rerank else 0.0
+            dtw_dist = dtw_by_index.get(int(idx), 0.0)
             dtw_sim = math.exp(-0.55 * dtw_dist) if use_dtw_rerank else float(shape_norm[idx])
 
             # Blend cosine shape, DTW shape, and semantic score

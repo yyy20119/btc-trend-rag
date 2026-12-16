@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from src.features import build_historical_windows
-from src.rag_store import TrendRAGStore, faiss_available
+from src.rag_store import TrendRAGStore, _dtw_distances, faiss_available
 
 
 def _make_df(n_days: int = 280) -> pd.DataFrame:
@@ -49,3 +49,23 @@ def test_faiss_wired_on_build_load(tmp_path: Path) -> None:
     assert len(matches) == 3
     if faiss_available():
         assert reloaded._candidate_backend == "faiss"
+
+
+def _reference_dtw(left: np.ndarray, right: np.ndarray) -> float:
+    n, m = len(left), len(right)
+    table = np.full((n + 1, m + 1), np.inf)
+    table[0, 0] = 0.0
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            cost = abs(float(left[i - 1]) - float(right[j - 1]))
+            table[i, j] = cost + min(table[i - 1, j], table[i, j - 1], table[i - 1, j - 1])
+    return float(table[n, m] / max(n, m))
+
+
+def test_batched_dtw_matches_the_pairwise_recurrence():
+    rng = np.random.default_rng(0)
+    query = rng.normal(size=36)
+    rows = rng.normal(size=(6, 36))
+    batched = _dtw_distances(query, rows)
+    single = [_reference_dtw(query, row) for row in rows]
+    assert np.allclose(batched, single)
